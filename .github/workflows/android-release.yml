@@ -48,9 +48,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "${SDK_ROOT}" ]; then
-            echo "::error::Pre-installed Android SDK directory not found at '${SDK_ROOT}'."
+          SDK_ROOT=""
+          for candidate in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk" "/opt/android/sdk"; do
+            if [ -n "${candidate}" ] && [ -d "${candidate}" ]; then
+              SDK_ROOT="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${SDK_ROOT}" ]; then
+            echo "::error::Android SDK directory not found. Checked ANDROID_HOME, ANDROID_SDK_ROOT, /usr/local/lib/android/sdk, and /opt/android/sdk."
             exit 1
           fi
 
@@ -83,11 +89,12 @@ jobs:
             echo "${SDK_ROOT}/platform-tools"
           } >> "${GITHUB_PATH}"
 
+          SDKMANAGER_VER="$("${SDKMANAGER}" --version </dev/null)"
           echo "ANDROID_HOME=${SDK_ROOT}"
           echo "Using sdkmanager: ${SDKMANAGER}"
-          echo "sdkmanager version: $("${SDKMANAGER}" --version </dev/null)"
+          echo "sdkmanager version: ${SDKMANAGER_VER}"
 
-      - name: Install required Android SDK packages & accept licenses (API ${{ env.ANDROID_COMPILE_SDK }})
+      - name: Verify or install required Android SDK packages (API ${{ env.ANDROID_COMPILE_SDK }})
         shell: bash
         run: |
           set -euo pipefail
@@ -96,43 +103,85 @@ jobs:
           BUILD_TOOLS_PKG="build-tools;${ANDROID_BUILD_TOOLS}"
           INSTALL_LOG="${RUNNER_TEMP}/sdk-install.log"
 
-          echo "Installing only required packages: platform-tools, ${BUILD_TOOLS_PKG}, ${PLATFORM_PKG}"
-          echo "No Google TV, Android XR, microXR, preview, or emulator system images will be installed."
-
-          # Non-interactively accepts only the license terms prompted for the three required
-          # packages above (subject to the project owner's acceptance of the Android SDK terms).
-          # Finite 400-byte printf buffer fits inside the OS pipe buffer (no SIGPIPE under pipefail).
-          if ! printf 'y\n%.0s' {1..200} | sdkmanager --sdk_root="${SDK_ROOT}" --install \
-            "platform-tools" \
-            "${BUILD_TOOLS_PKG}" \
-            "${PLATFORM_PKG}" >"${INSTALL_LOG}" 2>&1; then
-            cat "${INSTALL_LOG}"
-            echo "::error::Failed to accept required license(s) or install required Android SDK packages. Matching packages:"
-            sdkmanager --sdk_root="${SDK_ROOT}" --list </dev/null 2>/dev/null | grep -E 'platforms;android-37|build-tools;37' || true
-            exit 1
+          MISSING_PKGS=()
+          if [ ! -x "${SDK_ROOT}/platform-tools/adb" ]; then
+            MISSING_PKGS+=("platform-tools")
           fi
-          tail -n 20 "${INSTALL_LOG}"
+          if [ ! -f "${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar" ]; then
+            MISSING_PKGS+=("${PLATFORM_PKG}")
+          fi
+          if [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/aapt2" ] || \
+             [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" ] || \
+             [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/zipalign" ]; then
+            MISSING_PKGS+=("${BUILD_TOOLS_PKG}")
+          fi
+
+          if [ "${#MISSING_PKGS[@]}" -eq 0 ] && [ -s "${SDK_ROOT}/licenses/android-sdk-license" ]; then
+            echo "All required Android SDK packages and android-sdk-license are already present on this runner."
+          else
+            if [ "${#MISSING_PKGS[@]}" -eq 0 ]; then
+              echo "::error::Required SDK packages exist, but ${SDK_ROOT}/licenses/android-sdk-license is missing or empty. Review and accept the Android SDK License Agreement on the runner."
+              exit 1
+            fi
+
+            echo "Missing required packages: ${MISSING_PKGS[*]}"
+            echo "No Google TV, Android XR, microXR, preview, or emulator system images will be installed."
+
+            LICENSES_BEFORE="$(ls -1 "${SDK_ROOT}/licenses" 2>/dev/null | sort || true)"
+
+            if [ -s "${SDK_ROOT}/licenses/android-sdk-license" ]; then
+              echo "android-sdk-license already accepted; running non-interactive install with closed stdin."
+              if ! sdkmanager --sdk_root="${SDK_ROOT}" --install "${MISSING_PKGS[@]}" </dev/null >"${INSTALL_LOG}" 2>&1; then
+                cat "${INSTALL_LOG}"
+                echo "::error::Failed to install required Android SDK packages (${MISSING_PKGS[*]}). Matching packages:"
+                sdkmanager --sdk_root="${SDK_ROOT}" --list </dev/null 2>/dev/null | grep -E 'platforms;android-37|build-tools;37' || true
+                exit 1
+              fi
+            else
+              # Only android-sdk-license is needed for platform-tools, build-tools, and platforms.
+              # Send a single 'y' confirmation (subject to the project owner's acceptance of the
+              # Android SDK License Agreement) instead of blindly accepting multiple unrelated licenses.
+              echo "android-sdk-license not yet present; supplying single confirmation for required package license only."
+              if ! printf 'y\n' | sdkmanager --sdk_root="${SDK_ROOT}" --install "${MISSING_PKGS[@]}" >"${INSTALL_LOG}" 2>&1; then
+                cat "${INSTALL_LOG}"
+                echo "::error::Failed to accept android-sdk-license or install (${MISSING_PKGS[*]}). If additional license terms were prompted, review and accept them explicitly. Matching packages:"
+                sdkmanager --sdk_root="${SDK_ROOT}" --list </dev/null 2>/dev/null | grep -E 'platforms;android-37|build-tools;37' || true
+                exit 1
+              fi
+            fi
+
+            tail -n 20 "${INSTALL_LOG}"
+            LICENSES_AFTER="$(ls -1 "${SDK_ROOT}/licenses" 2>/dev/null | sort || true)"
+            if [ "${LICENSES_BEFORE}" != "${LICENSES_AFTER}" ]; then
+              echo "License directory updated:"
+              echo "${LICENSES_AFTER}"
+            fi
+          fi
 
           if [ ! -s "${SDK_ROOT}/licenses/android-sdk-license" ]; then
-            cat "${INSTALL_LOG}"
             echo "::error::Required license file ${SDK_ROOT}/licenses/android-sdk-license is missing or empty."
             exit 1
           fi
-
+          if [ ! -x "${SDK_ROOT}/platform-tools/adb" ]; then
+            echo "::error::Required platform-tools binary missing at ${SDK_ROOT}/platform-tools/adb."
+            exit 1
+          fi
           if [ ! -f "${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar" ]; then
             echo "::error::Required platform android.jar missing at ${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar."
             exit 1
           fi
-
-          if [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/aapt2" ] || [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" ]; then
+          if [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/aapt2" ] || \
+             [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" ] || \
+             [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/zipalign" ]; then
             echo "::error::Required build-tools ${ANDROID_BUILD_TOOLS} binaries missing under ${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}."
             exit 1
           fi
 
           echo "Verified required SDK components and license:"
-          ls -1 "${SDK_ROOT}/licenses"
-          echo "Platform OK: ${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar"
-          echo "Build-tools OK: ${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}"
+          echo "  License OK: ${SDK_ROOT}/licenses/android-sdk-license"
+          echo "  Platform-tools OK: ${SDK_ROOT}/platform-tools/adb"
+          echo "  Platform OK: ${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar"
+          echo "  Build-tools OK: ${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}"
 
       - name: Verify project structure and Gradle configuration
         shell: bash
@@ -202,7 +251,7 @@ jobs:
 
           if [ "$COUNT" -eq 3 ]; then
             KEYSTORE_FILE="${RUNNER_TEMP}/release-upload.jks"
-            printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            printf '%s' "${KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
             if [ ! -s "${KEYSTORE_FILE}" ]; then
               echo "::error::Decoded release keystore is empty. Verify KEYSTORE_BASE64 secret."
               exit 1
@@ -339,14 +388,18 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           AAPT2="${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/aapt2"
           APKSIGNER="${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          ZIPALIGN="${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/zipalign"
 
-          if [ ! -x "${AAPT2}" ] || [ ! -x "${APKSIGNER}" ]; then
+          if [ ! -x "${AAPT2}" ] || [ ! -x "${APKSIGNER}" ] || [ ! -x "${ZIPALIGN}" ]; then
             echo "::error::Android build-tools ${ANDROID_BUILD_TOOLS} binaries not found in ${SDK_ROOT}."
             exit 1
           fi
 
+          echo "Verifying APK zip alignment..."
+          "${ZIPALIGN}" -c 4 "${RAW_APK_PATH}"
+
           echo "Verifying APK signature..."
-          "${APKSIGNER}" verify --verbose "${RAW_APK_PATH}"
+          "${APKSIGNER}" verify --verbose --print-certs "${RAW_APK_PATH}"
 
           BADGING="$("${AAPT2}" dump badging "${RAW_APK_PATH}")"
           echo "${BADGING}" | grep -E '^(package:|minSdkVersion:|sdkVersion:|targetSdkVersion:|native-code:|uses-permission:)'
@@ -359,6 +412,10 @@ jobs:
 
           if [ "${ACTUAL_PKG}" != "${EXPECTED_APP_ID}" ]; then
             echo "::error::Package ID mismatch: expected '${EXPECTED_APP_ID}', got '${ACTUAL_PKG}'."
+            exit 1
+          fi
+          if [ -z "${ACTUAL_VER_CODE}" ] || [ -z "${ACTUAL_VER_NAME}" ]; then
+            echo "::error::Missing versionCode or versionName in APK manifest metadata."
             exit 1
           fi
 
