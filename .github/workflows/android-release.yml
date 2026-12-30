@@ -510,19 +510,6 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - name: Check that release does not already exist
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if gh release view "${TAG_NAME}" --repo "${REPO}" >/dev/null 2>&1; then
-            echo "::error::GitHub Release '${TAG_NAME}' already exists. Refusing to overwrite an existing release. Use a new version tag (e.g., v1.1) or delete the existing release manually."
-            exit 1
-          fi
-
       - name: Download verified APK artifact
         uses: actions/download-artifact@v4
         with:
@@ -530,6 +517,7 @@ jobs:
           path: ${{ runner.temp }}/release-assets
 
       - name: Verify release asset and prepare release notes
+        id: verify_asset
         shell: bash
         env:
           TAG_NAME: ${{ github.ref_name }}
@@ -544,15 +532,43 @@ jobs:
         run: |
           set -euo pipefail
           ASSETS_DIR="${RUNNER_TEMP}/release-assets"
-          if [ ! -s "${ASSETS_DIR}/${APK_NAME}" ]; then
-            echo "::error::Release APK '${APK_NAME}' is missing or empty."
+
+          if [ -z "${APK_NAME}" ]; then
+            echo "::error::Build job output 'apk_name' is empty. Cannot locate APK to attach to release."
             exit 1
           fi
+
+          echo "Downloaded artifact directory contents (${ASSETS_DIR}):"
+          find "${ASSETS_DIR}" -maxdepth 3 -ls
+
+          APK_PATH="${ASSETS_DIR}/${APK_NAME}"
+          CHECKSUM_PATH="${ASSETS_DIR}/SHA256SUMS.txt"
+
+          if [ ! -f "${APK_PATH}" ] || [ ! -s "${APK_PATH}" ]; then
+            echo "::error::Downloaded APK '${APK_PATH}' is missing or empty."
+            exit 1
+          fi
+          if [ ! -f "${CHECKSUM_PATH}" ] || [ ! -s "${CHECKSUM_PATH}" ]; then
+            echo "::error::Downloaded checksum file '${CHECKSUM_PATH}' is missing or empty."
+            exit 1
+          fi
+
+          APK_SIZE_BYTES="$(stat -c%s "${APK_PATH}")"
+          APK_SIZE_HUMAN="$(ls -lh "${APK_PATH}" | awk '{print $5}')"
+          echo "Verified APK file: ${APK_NAME} (${APK_SIZE_HUMAN}, ${APK_SIZE_BYTES} bytes)"
 
           (
             cd "${ASSETS_DIR}"
             sha256sum -c SHA256SUMS.txt
           )
+
+          ACTUAL_SHA256="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          if [ -n "${SHA256}" ] && [ "${ACTUAL_SHA256}" != "${SHA256}" ]; then
+            echo "::error::APK SHA-256 mismatch! Build job reported '${SHA256}', downloaded file is '${ACTUAL_SHA256}'."
+            exit 1
+          fi
+          echo "Verified SHA-256: ${ACTUAL_SHA256}"
+          echo "apk_size_bytes=${APK_SIZE_BYTES}" >> "$GITHUB_OUTPUT"
 
           if [ "${SIGNING_MODE}" = "release" ]; then
             SIGNING_BANNER=""
@@ -579,28 +595,95 @@ jobs:
           - **Architectures:** \`${NATIVE_ABIS}\`
           - **Permissions:** Offline only (\`VIBRATE\` only — no \`INTERNET\`, no ads, no analytics)
           - **Signing:** ${SIGNING_NOTE}
-          - **SHA-256:** \`${SHA256}\`
+          - **APK Size:** ${APK_SIZE_HUMAN} (${APK_SIZE_BYTES} bytes)
+          - **SHA-256:** \`${ACTUAL_SHA256}\`
 
           ### Installation
           Download \`${APK_NAME}\` below on your Android device and open it to install. Verify integrity against \`SHA256SUMS.txt\` if desired.
           EOF
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release & verify attached assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           APK_NAME: ${{ needs.build.outputs.apk_name }}
+          EXPECTED_APK_BYTES: ${{ steps.verify_asset.outputs.apk_size_bytes }}
         run: |
           set -euo pipefail
           ASSETS_DIR="${RUNNER_TEMP}/release-assets"
+          APK_PATH="${ASSETS_DIR}/${APK_NAME}"
+          CHECKSUM_PATH="${ASSETS_DIR}/SHA256SUMS.txt"
           RELEASE_TITLE="Callbreak ${TAG_NAME} – Android APK"
 
-          gh release create "${TAG_NAME}" \
-            "${ASSETS_DIR}/${APK_NAME}" \
-            "${ASSETS_DIR}/SHA256SUMS.txt" \
-            --repo "${REPO}" \
-            --title "${RELEASE_TITLE}" \
-            --notes-file "${RUNNER_TEMP}/release-notes.md" \
-            --verify-tag
+          if gh release view "${TAG_NAME}" --repo "${REPO}" >/dev/null 2>&1; then
+            EXISTING_ASSETS="$(gh release view "${TAG_NAME}" --repo "${REPO}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            echo "Release '${TAG_NAME}' already exists. Current assets:"
+            if [ -n "${EXISTING_ASSETS}" ]; then
+              echo "${EXISTING_ASSETS}"
+            else
+              echo "  (none)"
+            fi
+
+            if echo "${EXISTING_ASSETS}" | grep -Fxq "${APK_NAME}"; then
+              echo "::error::Release '${TAG_NAME}' already has asset '${APK_NAME}' attached. Refusing to overwrite an existing APK. Use a new version tag (e.g., v1.1) or delete the existing asset manually if replacement is intended."
+              exit 1
+            fi
+
+            echo "Release '${TAG_NAME}' is missing '${APK_NAME}'. Safely uploading missing asset(s) without modifying existing release text or overwriting any APK..."
+            gh release upload "${TAG_NAME}" \
+              "${APK_PATH}" \
+              "${CHECKSUM_PATH}" \
+              --repo "${REPO}" \
+              --clobber
+          else
+            echo "Creating GitHub Release '${TAG_NAME}' titled '${RELEASE_TITLE}' with assets:"
+            echo "  - ${APK_NAME} (${EXPECTED_APK_BYTES} bytes)"
+            echo "  - SHA256SUMS.txt"
+            gh release create "${TAG_NAME}" \
+              "${APK_PATH}" \
+              "${CHECKSUM_PATH}" \
+              --repo "${REPO}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file "${RUNNER_TEMP}/release-notes.md" \
+              --verify-tag
+          fi
+
+          # Verify directly against the GitHub API that both assets are actually attached and non-empty
+          RELEASE_JSON="$(gh release view "${TAG_NAME}" --repo "${REPO}" --json url,assets)"
+          echo "Published release asset verification:"
+          echo "${RELEASE_JSON}"
+
+          UPLOADED_APK_SIZE="$(echo "${RELEASE_JSON}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          target = sys.argv[1]
+          for a in data.get("assets", []):
+              if a.get("name") == target:
+                  print(a.get("size", 0))
+                  break
+          ' "${APK_NAME}")"
+
+          HAS_CHECKSUM="$(echo "${RELEASE_JSON}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          print("yes" if any(a.get("name") == "SHA256SUMS.txt" and a.get("size", 0) > 0 for a in data.get("assets", [])) else "no")
+          ')"
+
+          if [ -z "${UPLOADED_APK_SIZE}" ] || [ "${UPLOADED_APK_SIZE}" -le 0 ]; then
+            echo "::error::Post-upload check FAILED: '${APK_NAME}' was not found among release '${TAG_NAME}' assets!"
+            exit 1
+          fi
+          if [ "${UPLOADED_APK_SIZE}" -ne "${EXPECTED_APK_BYTES}" ]; then
+            echo "::error::Post-upload size mismatch for '${APK_NAME}': expected ${EXPECTED_APK_BYTES} bytes, GitHub reports ${UPLOADED_APK_SIZE} bytes."
+            exit 1
+          fi
+          if [ "${HAS_CHECKSUM}" != "yes" ]; then
+            echo "::error::Post-upload check FAILED: 'SHA256SUMS.txt' was not found (or is empty) among release '${TAG_NAME}' assets!"
+            exit 1
+          fi
+
+          RELEASE_URL="$(echo "${RELEASE_JSON}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("url", ""))')"
+          echo "SUCCESS: Verified '${APK_NAME}' (${UPLOADED_APK_SIZE} bytes) and 'SHA256SUMS.txt' attached to ${RELEASE_URL}"
+
