@@ -46,8 +46,11 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: false
+          packages: ''
 
-      - name: Install Android SDK components (API ${{ env.ANDROID_COMPILE_SDK }})
+      - name: Accept Android SDK licenses (non-interactive)
         shell: bash
         run: |
           set -euo pipefail
@@ -61,17 +64,55 @@ jobs:
             exit 1
           fi
 
-          # Accept licenses without masking failures from sdkmanager --install
-          set +o pipefail
-          yes | sdkmanager --licenses >/dev/null
-          set -o pipefail
+          LICENSE_LOG="${RUNNER_TEMP}/sdk-licenses.log"
+          VERIFY_LOG="${RUNNER_TEMP}/sdk-licenses-verify.log"
 
+          echo "Accepting Android SDK licenses non-interactively under ${SDK_ROOT}..."
+          # Write a finite buffer of 'y\n' (400 bytes, fits inside the OS pipe buffer) so printf
+          # exits 0 without SIGPIPE and sdkmanager's true exit status is strictly enforced.
+          if ! printf 'y\n%.0s' {1..200} | sdkmanager --sdk_root="${SDK_ROOT}" --licenses >"${LICENSE_LOG}" 2>&1; then
+            cat "${LICENSE_LOG}"
+            echo "::error::Non-interactive Android SDK license acceptance failed."
+            exit 1
+          fi
+
+          echo "Verifying all Android SDK licenses are accepted..."
+          if ! sdkmanager --sdk_root="${SDK_ROOT}" --licenses </dev/null >"${VERIFY_LOG}" 2>&1; then
+            cat "${VERIFY_LOG}"
+            echo "::error::Android SDK license verification failed."
+            exit 1
+          fi
+
+          if grep -qE '[1-9][0-9]* of [0-9]+ SDK package licenses not accepted|Accept\? \(y/N\):' "${VERIFY_LOG}"; then
+            cat "${VERIFY_LOG}"
+            echo "::error::Unaccepted Android SDK package licenses remain after non-interactive acceptance."
+            exit 1
+          fi
+
+          if [ ! -s "${SDK_ROOT}/licenses/android-sdk-license" ]; then
+            cat "${LICENSE_LOG}"
+            echo "::error::Required license file ${SDK_ROOT}/licenses/android-sdk-license is missing or empty."
+            exit 1
+          fi
+
+          echo "Android SDK licenses verified successfully:"
+          ls -1 "${SDK_ROOT}/licenses"
+
+      - name: Install required Android SDK components (API ${{ env.ANDROID_COMPILE_SDK }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           PLATFORM_PKG="platforms;android-${ANDROID_COMPILE_SDK}"
           BUILD_TOOLS_PKG="build-tools;${ANDROID_BUILD_TOOLS}"
-          echo "Installing SDK packages: platform-tools, ${BUILD_TOOLS_PKG}, ${PLATFORM_PKG}"
-          if ! sdkmanager --install "platform-tools" "${BUILD_TOOLS_PKG}" "${PLATFORM_PKG}"; then
+
+          echo "Installing only required SDK packages: platform-tools, ${BUILD_TOOLS_PKG}, ${PLATFORM_PKG}"
+          if ! sdkmanager --sdk_root="${SDK_ROOT}" --install \
+            "platform-tools" \
+            "${BUILD_TOOLS_PKG}" \
+            "${PLATFORM_PKG}" </dev/null; then
             echo "::error::Failed to install required Android SDK packages. Available matching packages:"
-            sdkmanager --list 2>/dev/null | grep -E 'platforms;android-37|build-tools;37' || true
+            sdkmanager --sdk_root="${SDK_ROOT}" --list </dev/null 2>/dev/null | grep -E 'platforms;android-37|build-tools;37' || true
             exit 1
           fi
 
