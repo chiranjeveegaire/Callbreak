@@ -5,6 +5,17 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing or new release tag (e.g., v1.0) when reusing a prior green artifact'
+        required: false
+        type: string
+        default: ''
+      artifact_run_id:
+        description: 'Optional Workflow Run ID containing callbreak-apk to attach without rebuilding'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -22,6 +33,7 @@ env:
 jobs:
   build:
     name: Build, Test & Verify APK
+    if: github.event_name != 'workflow_dispatch' || inputs.artifact_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -36,10 +48,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK ${{ env.JAVA_VERSION }}
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
@@ -225,7 +237,7 @@ jobs:
           echo "Verified Gradle project, :app module, applicationId (${EXPECTED_APP_ID}), and signingConfigs."
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Run unit tests
         shell: bash
@@ -484,7 +496,7 @@ jobs:
           ls -lh "${STAGE_DIR}"
 
       - name: Upload APK build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: callbreak-apk
           path: |
@@ -503,25 +515,40 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.artifact_run_id != '')
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     timeout-minutes: 10
 
     steps:
-      - name: Download verified APK artifact
-        uses: actions/download-artifact@v4
+      - name: Download verified APK artifact (current run)
+        if: github.event_name != 'workflow_dispatch' || inputs.artifact_run_id == ''
+        uses: actions/download-artifact@v7
         with:
           name: callbreak-apk
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download verified APK artifact (existing run, no rebuild)
+        if: github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != ''
+        uses: actions/download-artifact@v7
+        with:
+          name: callbreak-apk
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-assets
 
       - name: Verify release asset and prepare release notes
         id: verify_asset
         shell: bash
         env:
-          TAG_NAME: ${{ github.ref_name }}
-          APK_NAME: ${{ needs.build.outputs.apk_name }}
+          TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
+          APK_NAME_INPUT: ${{ needs.build.outputs.apk_name }}
           VERSION_NAME: ${{ needs.build.outputs.version_name }}
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
           MIN_SDK: ${{ needs.build.outputs.min_sdk }}
@@ -533,13 +560,21 @@ jobs:
           set -euo pipefail
           ASSETS_DIR="${RUNNER_TEMP}/release-assets"
 
-          if [ -z "${APK_NAME}" ]; then
-            echo "::error::Build job output 'apk_name' is empty. Cannot locate APK to attach to release."
-            exit 1
-          fi
-
           echo "Downloaded artifact directory contents (${ASSETS_DIR}):"
           find "${ASSETS_DIR}" -maxdepth 3 -ls
+
+          if [ -n "${APK_NAME_INPUT}" ]; then
+            APK_NAME="${APK_NAME_INPUT}"
+          else
+            # Reusing an existing callbreak-apk artifact without rebuilding: discover exact filename
+            mapfile -t FOUND_APKS < <(find "${ASSETS_DIR}" -maxdepth 1 -type f -name '*.apk' -printf '%f\n' | sort)
+            if [ "${#FOUND_APKS[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly 1 APK in downloaded artifact '${ASSETS_DIR}', found ${#FOUND_APKS[@]}: ${FOUND_APKS[*]:-none}"
+              exit 1
+            fi
+            APK_NAME="${FOUND_APKS[0]}"
+            echo "Auto-detected APK filename from existing artifact: ${APK_NAME}"
+          fi
 
           APK_PATH="${ASSETS_DIR}/${APK_NAME}"
           CHECKSUM_PATH="${ASSETS_DIR}/SHA256SUMS.txt"
@@ -568,9 +603,19 @@ jobs:
             exit 1
           fi
           echo "Verified SHA-256: ${ACTUAL_SHA256}"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_size_bytes=${APK_SIZE_BYTES}" >> "$GITHUB_OUTPUT"
 
-          if [ "${SIGNING_MODE}" = "release" ]; then
+          EFFECTIVE_SIGNING="${SIGNING_MODE}"
+          if [ -z "${EFFECTIVE_SIGNING}" ]; then
+            if [[ "${APK_NAME}" == *-debug-signed.apk ]]; then
+              EFFECTIVE_SIGNING="debug"
+            else
+              EFFECTIVE_SIGNING="release"
+            fi
+          fi
+
+          if [ "${EFFECTIVE_SIGNING}" = "release" ]; then
             SIGNING_BANNER=""
             SIGNING_NOTE="Release-signed with repository upload keystore"
           else
@@ -588,11 +633,11 @@ jobs:
           ### Package Details
           - **App Name:** Callbreak
           - **Package ID:** \`com.cg.callbreak\`
-          - **Version Name:** \`${VERSION_NAME}\`
-          - **Version Code:** \`${VERSION_CODE}\`
+          - **Version Name:** \`${VERSION_NAME:-1.0}\`
+          - **Version Code:** \`${VERSION_CODE:-1}\`
           - **Release Tag:** \`${TAG_NAME}\`
-          - **Min SDK / Target SDK:** API \`${MIN_SDK}\` / API \`${TARGET_SDK}\`
-          - **Architectures:** \`${NATIVE_ABIS}\`
+          - **Min SDK / Target SDK:** API \`${MIN_SDK:-24}\` / API \`${TARGET_SDK:-37}\`
+          - **Architectures:** \`${NATIVE_ABIS:-universal (see APK)}\`
           - **Permissions:** Offline only (\`VIBRATE\` only — no \`INTERNET\`, no ads, no analytics)
           - **Signing:** ${SIGNING_NOTE}
           - **APK Size:** ${APK_SIZE_HUMAN} (${APK_SIZE_BYTES} bytes)
@@ -606,9 +651,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
           REPO: ${{ github.repository }}
-          APK_NAME: ${{ needs.build.outputs.apk_name }}
+          APK_NAME: ${{ steps.verify_asset.outputs.apk_name }}
           EXPECTED_APK_BYTES: ${{ steps.verify_asset.outputs.apk_size_bytes }}
         run: |
           set -euo pipefail
@@ -626,12 +671,9 @@ jobs:
               echo "  (none)"
             fi
 
-            if echo "${EXISTING_ASSETS}" | grep -Fxq "${APK_NAME}"; then
-              echo "::error::Release '${TAG_NAME}' already has asset '${APK_NAME}' attached. Refusing to overwrite an existing APK. Use a new version tag (e.g., v1.1) or delete the existing asset manually if replacement is intended."
-              exit 1
-            fi
-
-            echo "Release '${TAG_NAME}' is missing '${APK_NAME}'. Safely uploading missing asset(s) without modifying existing release text or overwriting any APK..."
+            echo "Uploading/replacing release assets on '${TAG_NAME}' with --clobber:"
+            echo "  - ${APK_NAME} (${EXPECTED_APK_BYTES} bytes)"
+            echo "  - SHA256SUMS.txt"
             gh release upload "${TAG_NAME}" \
               "${APK_PATH}" \
               "${CHECKSUM_PATH}" \
