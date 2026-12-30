@@ -44,77 +44,95 @@ jobs:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: false
-          packages: ''
-
-      - name: Accept Android SDK licenses (non-interactive)
+      - name: Configure pre-installed Android SDK & PATH
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          if [ -z "${SDK_ROOT}" ]; then
-            echo "::error::Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set after setup-android."
-            exit 1
-          fi
-          if ! command -v sdkmanager >/dev/null 2>&1; then
-            echo "::error::sdkmanager not found on PATH."
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "${SDK_ROOT}" ]; then
+            echo "::error::Pre-installed Android SDK directory not found at '${SDK_ROOT}'."
             exit 1
           fi
 
-          LICENSE_LOG="${RUNNER_TEMP}/sdk-licenses.log"
-          VERIFY_LOG="${RUNNER_TEMP}/sdk-licenses-verify.log"
+          SDKMANAGER=""
+          if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            # Fallback to the newest versioned cmdline-tools directory on the runner
+            CANDIDATE="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n1 || true)"
+            if [ -n "${CANDIDATE}" ] && [ -x "${CANDIDATE}" ]; then
+              SDKMANAGER="${CANDIDATE}"
+            elif command -v sdkmanager >/dev/null 2>&1; then
+              SDKMANAGER="$(command -v sdkmanager)"
+            fi
+          fi
 
-          echo "Accepting Android SDK licenses non-interactively under ${SDK_ROOT}..."
-          # Write a finite buffer of 'y\n' (400 bytes, fits inside the OS pipe buffer) so printf
-          # exits 0 without SIGPIPE and sdkmanager's true exit status is strictly enforced.
-          if ! printf 'y\n%.0s' {1..200} | sdkmanager --sdk_root="${SDK_ROOT}" --licenses >"${LICENSE_LOG}" 2>&1; then
-            cat "${LICENSE_LOG}"
-            echo "::error::Non-interactive Android SDK license acceptance failed."
+          if [ -z "${SDKMANAGER}" ] || [ ! -x "${SDKMANAGER}" ]; then
+            echo "::error::Executable sdkmanager not found under '${SDK_ROOT}/cmdline-tools' or on PATH."
+            ls -la "${SDK_ROOT}/cmdline-tools" 2>&1 || true
             exit 1
           fi
 
-          echo "Verifying all Android SDK licenses are accepted..."
-          if ! sdkmanager --sdk_root="${SDK_ROOT}" --licenses </dev/null >"${VERIFY_LOG}" 2>&1; then
-            cat "${VERIFY_LOG}"
-            echo "::error::Android SDK license verification failed."
-            exit 1
-          fi
+          CMDLINE_BIN="$(dirname "${SDKMANAGER}")"
+          {
+            echo "ANDROID_HOME=${SDK_ROOT}"
+            echo "ANDROID_SDK_ROOT=${SDK_ROOT}"
+          } >> "${GITHUB_ENV}"
+          {
+            echo "${CMDLINE_BIN}"
+            echo "${SDK_ROOT}/platform-tools"
+          } >> "${GITHUB_PATH}"
 
-          if grep -qE '[1-9][0-9]* of [0-9]+ SDK package licenses not accepted|Accept\? \(y/N\):' "${VERIFY_LOG}"; then
-            cat "${VERIFY_LOG}"
-            echo "::error::Unaccepted Android SDK package licenses remain after non-interactive acceptance."
+          echo "ANDROID_HOME=${SDK_ROOT}"
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          echo "sdkmanager version: $("${SDKMANAGER}" --version </dev/null)"
+
+      - name: Install required Android SDK packages & accept licenses (API ${{ env.ANDROID_COMPILE_SDK }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME}"
+          PLATFORM_PKG="platforms;android-${ANDROID_COMPILE_SDK}"
+          BUILD_TOOLS_PKG="build-tools;${ANDROID_BUILD_TOOLS}"
+          INSTALL_LOG="${RUNNER_TEMP}/sdk-install.log"
+
+          echo "Installing only required packages: platform-tools, ${BUILD_TOOLS_PKG}, ${PLATFORM_PKG}"
+          echo "No Google TV, Android XR, microXR, preview, or emulator system images will be installed."
+
+          # Non-interactively accepts only the license terms prompted for the three required
+          # packages above (subject to the project owner's acceptance of the Android SDK terms).
+          # Finite 400-byte printf buffer fits inside the OS pipe buffer (no SIGPIPE under pipefail).
+          if ! printf 'y\n%.0s' {1..200} | sdkmanager --sdk_root="${SDK_ROOT}" --install \
+            "platform-tools" \
+            "${BUILD_TOOLS_PKG}" \
+            "${PLATFORM_PKG}" >"${INSTALL_LOG}" 2>&1; then
+            cat "${INSTALL_LOG}"
+            echo "::error::Failed to accept required license(s) or install required Android SDK packages. Matching packages:"
+            sdkmanager --sdk_root="${SDK_ROOT}" --list </dev/null 2>/dev/null | grep -E 'platforms;android-37|build-tools;37' || true
             exit 1
           fi
+          tail -n 20 "${INSTALL_LOG}"
 
           if [ ! -s "${SDK_ROOT}/licenses/android-sdk-license" ]; then
-            cat "${LICENSE_LOG}"
+            cat "${INSTALL_LOG}"
             echo "::error::Required license file ${SDK_ROOT}/licenses/android-sdk-license is missing or empty."
             exit 1
           fi
 
-          echo "Android SDK licenses verified successfully:"
-          ls -1 "${SDK_ROOT}/licenses"
-
-      - name: Install required Android SDK components (API ${{ env.ANDROID_COMPILE_SDK }})
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          PLATFORM_PKG="platforms;android-${ANDROID_COMPILE_SDK}"
-          BUILD_TOOLS_PKG="build-tools;${ANDROID_BUILD_TOOLS}"
-
-          echo "Installing only required SDK packages: platform-tools, ${BUILD_TOOLS_PKG}, ${PLATFORM_PKG}"
-          if ! sdkmanager --sdk_root="${SDK_ROOT}" --install \
-            "platform-tools" \
-            "${BUILD_TOOLS_PKG}" \
-            "${PLATFORM_PKG}" </dev/null; then
-            echo "::error::Failed to install required Android SDK packages. Available matching packages:"
-            sdkmanager --sdk_root="${SDK_ROOT}" --list </dev/null 2>/dev/null | grep -E 'platforms;android-37|build-tools;37' || true
+          if [ ! -f "${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar" ]; then
+            echo "::error::Required platform android.jar missing at ${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar."
             exit 1
           fi
+
+          if [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/aapt2" ] || [ ! -x "${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" ]; then
+            echo "::error::Required build-tools ${ANDROID_BUILD_TOOLS} binaries missing under ${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}."
+            exit 1
+          fi
+
+          echo "Verified required SDK components and license:"
+          ls -1 "${SDK_ROOT}/licenses"
+          echo "Platform OK: ${SDK_ROOT}/platforms/android-${ANDROID_COMPILE_SDK}/android.jar"
+          echo "Build-tools OK: ${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}"
 
       - name: Verify project structure and Gradle configuration
         shell: bash
