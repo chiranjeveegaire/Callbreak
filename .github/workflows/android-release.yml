@@ -1,0 +1,357 @@
+name: Android APK Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_APP_ID: com.cg.callbreak
+  ANDROID_COMPILE_SDK: '37.0'
+  ANDROID_BUILD_TOOLS: '37.0.0'
+  JAVA_VERSION: '21'
+
+jobs:
+  build:
+    name: Build, Test & Verify APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      apk_name: ${{ steps.package.outputs.apk_name }}
+      version_name: ${{ steps.verify.outputs.version_name }}
+      version_code: ${{ steps.verify.outputs.version_code }}
+      signing_mode: ${{ steps.signing.outputs.signing_mode }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components (API 37.0)
+        shell: bash
+        run: |
+          set -e
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "platforms;android-${ANDROID_COMPILE_SDK}"
+
+      - name: Ensure Gradle wrapper is executable
+        shell: bash
+        run: |
+          if [ ! -f ./gradlew ]; then
+            echo "::error::Missing Gradle wrapper (./gradlew). Cannot build Android APK."
+            exit 1
+          fi
+          chmod +x ./gradlew
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        shell: bash
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Prepare signing configuration
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          HAS_KS=0
+          HAS_SP=0
+          HAS_KP=0
+          [ -n "${KEYSTORE_BASE64}" ] && HAS_KS=1
+          [ -n "${STORE_PASSWORD}" ] && HAS_SP=1
+          [ -n "${KEY_PASSWORD}" ] && HAS_KP=1
+          COUNT=$((HAS_KS + HAS_SP + HAS_KP))
+
+          if [ "$COUNT" -eq 3 ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/release-upload.jks"
+            printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            if [ ! -s "${KEYSTORE_FILE}" ]; then
+              echo "::error::Decoded release keystore is empty. Verify KEYSTORE_BASE64 secret."
+              exit 1
+            fi
+            keytool -list -keystore "${KEYSTORE_FILE}" -storepass:env STORE_PASSWORD >/dev/null
+            echo "signing_mode=release" >> "$GITHUB_OUTPUT"
+            echo "KEYSTORE_FILE=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "Release signing keystore validated."
+          elif [ "$COUNT" -gt 0 ]; then
+            echo "::error::Incomplete release signing secrets. Provide all three (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) or leave all three unset."
+            exit 1
+          else
+            echo "::warning::Release signing secrets are not configured (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD). Falling back to a debug-signed installable APK matching app/build.gradle.kts debugConfig."
+            if [ ! -f "${GITHUB_WORKSPACE}/debug.keystore" ]; then
+              eval "$(python3 - <<'PY'
+          import pathlib, re, shlex
+          text = pathlib.Path("app/build.gradle.kts").read_text()
+          m = re.search(r'create\("debugConfig"\)\s*\{', text)
+          if not m:
+              raise SystemExit("debugConfig block not found")
+          depth = 1
+          i = m.end()
+          while i < len(text) and depth > 0:
+              if text[i] == '{':
+                  depth += 1
+              elif text[i] == '}':
+                  depth -= 1
+              i += 1
+          block = text[m.end():i-1]
+          for var, key in [("DEBUG_STOREPASS", "storePassword"), ("DEBUG_KEYPASS", "keyPassword"), ("DEBUG_ALIAS", "keyAlias")]:
+              km = re.search(rf'\b{key}\s*=\s*"([^"]+)"', block)
+              print(f'{var}={shlex.quote(km.group(1) if km else "")}')
+          PY
+          )"
+              if [ -z "${DEBUG_STOREPASS}" ] || [ -z "${DEBUG_KEYPASS}" ] || [ -z "${DEBUG_ALIAS}" ]; then
+                echo "::error::Could not read debugConfig parameters from app/build.gradle.kts."
+                exit 1
+              fi
+              export DEBUG_STOREPASS DEBUG_KEYPASS
+              keytool -genkeypair \
+                -v \
+                -keystore "${GITHUB_WORKSPACE}/debug.keystore" \
+                -storepass:env DEBUG_STOREPASS \
+                -keypass:env DEBUG_KEYPASS \
+                -alias "${DEBUG_ALIAS}" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+            fi
+            echo "signing_mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK
+        shell: bash
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${SIGNING_MODE}" = "release" ]; then
+            export KEYSTORE_PATH="${KEYSTORE_FILE}"
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace
+            echo "RAW_APK_PATH=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          else
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+            echo "RAW_APK_PATH=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify APK integrity, metadata, and offline policy
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "${RAW_APK_PATH}" ] || [ ! -s "${RAW_APK_PATH}" ]; then
+            echo "::error::Expected APK not found or empty at ${RAW_APK_PATH}."
+            exit 1
+          fi
+
+          AAPT2="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/aapt2"
+          APKSIGNER="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+
+          if [ ! -x "${AAPT2}" ] || [ ! -x "${APKSIGNER}" ]; then
+            echo "::error::Android build-tools ${ANDROID_BUILD_TOOLS} binaries not found in ${ANDROID_HOME}."
+            exit 1
+          fi
+
+          echo "Verifying APK signature..."
+          "${APKSIGNER}" verify --verbose "${RAW_APK_PATH}"
+
+          BADGING="$("${AAPT2}" dump badging "${RAW_APK_PATH}")"
+          echo "${BADGING}" | grep -E '^(package:|sdkVersion:|targetSdkVersion:|native-code:|uses-permission:)'
+
+          ACTUAL_PKG="$(echo "${BADGING}" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          ACTUAL_VER_CODE="$(echo "${BADGING}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+          ACTUAL_VER_NAME="$(echo "${BADGING}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+
+          if [ "${ACTUAL_PKG}" != "${EXPECTED_APP_ID}" ]; then
+            echo "::error::Package ID mismatch: expected '${EXPECTED_APP_ID}', got '${ACTUAL_PKG}'."
+            exit 1
+          fi
+
+          if ! echo "${BADGING}" | grep -q "native-code:.*'arm64-v8a'"; then
+            echo "::error::ARM64 (arm64-v8a) support missing from built APK."
+            exit 1
+          fi
+
+          if echo "${BADGING}" | grep -q "uses-permission: name='android.permission.INTERNET'"; then
+            echo "::error::Unexpected android.permission.INTERNET permission found in offline app APK."
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "${ACTUAL_VER_NAME}" != "${TAG_VER}" ]; then
+              echo "::warning::Tag version (${TAG_VER}) differs from APK versionName (${ACTUAL_VER_NAME})."
+            fi
+          fi
+
+          echo "version_name=${ACTUAL_VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${ACTUAL_VER_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Stage APK and SHA-256 checksum
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/apk-artifact"
+          mkdir -p "${STAGE_DIR}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APK_NAME="Callbreak-${GITHUB_REF_NAME}.apk"
+          else
+            APK_NAME="Callbreak-v${{ steps.verify.outputs.version_name }}.apk"
+          fi
+
+          cp "${RAW_APK_PATH}" "${STAGE_DIR}/${APK_NAME}"
+          (
+            cd "${STAGE_DIR}"
+            sha256sum "${APK_NAME}" > SHA256SUMS.txt
+          )
+          SHA256="$(awk '{print $1}' "${STAGE_DIR}/SHA256SUMS.txt")"
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          ls -lh "${STAGE_DIR}"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: callbreak-apk
+          path: |
+            ${{ runner.temp }}/apk-artifact/${{ steps.package.outputs.apk_name }}
+            ${{ runner.temp }}/apk-artifact/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up temporary signing files
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/release-upload.jks"
+          rm -f "${GITHUB_WORKSPACE}/debug.keystore"
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+
+    steps:
+      - name: Check that release does not already exist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${TAG_NAME}' already exists. Refusing to overwrite an existing release. Use a new version tag (e.g., v1.1) or delete the existing release manually."
+            exit 1
+          fi
+
+      - name: Download verified APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: callbreak-apk
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify release asset and prepare release notes
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          APK_NAME: ${{ needs.build.outputs.apk_name }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          SIGNING_MODE: ${{ needs.build.outputs.signing_mode }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          ASSETS_DIR="${RUNNER_TEMP}/release-assets"
+          if [ ! -s "${ASSETS_DIR}/${APK_NAME}" ]; then
+            echo "::error::Release APK '${APK_NAME}' is missing or empty."
+            exit 1
+          fi
+
+          (
+            cd "${ASSETS_DIR}"
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          if [ "${SIGNING_MODE}" = "release" ]; then
+            SIGNING_NOTE="Release-signed with repository upload keystore"
+          else
+            SIGNING_NOTE="Debug-signed (configure \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` secrets in repository settings for release signing)"
+          fi
+
+          cat <<EOF > "${RUNNER_TEMP}/release-notes.md"
+          ## Callbreak ${TAG_NAME}
+
+          Offline Android build for **CG Callbreak**.
+
+          ### Package Details
+          - **App Name:** Callbreak
+          - **Package ID:** \`com.cg.callbreak\`
+          - **Version Name:** \`${VERSION_NAME}\`
+          - **Version Code:** \`${VERSION_CODE}\`
+          - **Release Tag:** \`${TAG_NAME}\`
+          - **Android Support:** Android 7.0+ (API 24) through Android 17 (API 37)
+          - **Architectures:** Universal APK (includes \`arm64-v8a\`, \`armeabi-v7a\`, \`x86\`, \`x86_64\`)
+          - **Permissions:** Offline only (\`VIBRATE\` only — no \`INTERNET\`, no ads, no analytics)
+          - **Signing:** ${SIGNING_NOTE}
+          - **SHA-256:** \`${SHA256}\`
+
+          ### Installation
+          Download \`${APK_NAME}\` below on your Android device and open it to install. Verify integrity against \`SHA256SUMS.txt\` if desired.
+          EOF
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          APK_NAME: ${{ needs.build.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          ASSETS_DIR="${RUNNER_TEMP}/release-assets"
+          RELEASE_TITLE="Callbreak ${TAG_NAME} – Android APK"
+
+          gh release create "${TAG_NAME}" \
+            "${ASSETS_DIR}/${APK_NAME}" \
+            "${ASSETS_DIR}/SHA256SUMS.txt" \
+            --repo "${REPO}" \
+            --title "${RELEASE_TITLE}" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md" \
+            --verify-tag
