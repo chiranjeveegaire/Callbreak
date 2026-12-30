@@ -1,0 +1,6 @@
+{
+  "name": "Callbreak",
+  "description": "100% offline 4-player Callbreak card game with smart AI, Pass & Play, Custom Table, Super 8, Blind Bid, and Time Race modes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
