@@ -154,7 +154,6 @@ fun CallbreakNavHost(
             onToggleSound = appViewModel::setSoundEnabled,
             onToggleVibration = appViewModel::setVibrationEnabled,
             onToggleAnimation = appViewModel::setAnimationsEnabled,
-            onSelectCardSize = appViewModel::setCardSize,
             onSelectDisplayMode = appViewModel::setDisplayMode,
             onToggleEyeFilter = appViewModel::setEyeFilterEnabled,
             onDismiss = { showSettings = false }

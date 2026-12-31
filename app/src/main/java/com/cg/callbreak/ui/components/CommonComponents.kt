@@ -1,14 +1,6 @@
 package com.cg.callbreak.ui.components
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,27 +30,15 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.translate
-import com.cg.callbreak.domain.model.Suit
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import com.cg.callbreak.R
-import java.io.File
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -75,8 +55,6 @@ import com.cg.callbreak.ui.theme.IvoryText
 import com.cg.callbreak.ui.theme.LocalTablePalette
 import com.cg.callbreak.ui.theme.OnGold
 import com.cg.callbreak.ui.theme.PlayfairDisplayFontFamily
-import kotlin.math.sin
-import kotlin.random.Random
 
 @Composable
 fun CallbreakTopBar(
@@ -312,57 +290,3 @@ fun BrandEmblem(
         modifier = modifier.size(size)
     )
 }
-
-@Composable
-fun ConfettiBurstOverlay(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "confetti")
-    val progress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "confettiProgress"
-    )
-    val particles = remember {
-        val rng = Random(101)
-        val palette = listOf(
-            Color(0xFFF0CF65),
-            Color(0xFFD4AF37),
-            Color(0xFF4ADE80),
-            Color(0xFFFAF8F2),
-            Color(0xFFFF6B6B)
-        )
-        List(48) { idx ->
-            ConfettiParticle(
-                xRatio = rng.nextFloat(),
-                speed = 0.7f + rng.nextFloat() * 0.6f,
-                offset = rng.nextFloat(),
-                size = 6f + rng.nextFloat() * 8f,
-                color = palette[idx % palette.size]
-            )
-        }
-    }
-
-    Canvas(modifier = modifier.fillMaxSize()) {
-        for (p in particles) {
-            val cycle = (progress * p.speed + p.offset) % 1f
-            val x = (p.xRatio * size.width) + sin(cycle * 12f) * 20f
-            val y = cycle * size.height
-            drawRect(
-                color = p.color.copy(alpha = (1f - cycle * 0.5f).coerceIn(0f, 0.9f)),
-                topLeft = Offset(x, y),
-                size = Size(p.size, p.size * 0.55f)
-            )
-        }
-    }
-}
-
-private data class ConfettiParticle(
-    val xRatio: Float,
-    val speed: Float,
-    val offset: Float,
-    val size: Float,
-    val color: Color
-)

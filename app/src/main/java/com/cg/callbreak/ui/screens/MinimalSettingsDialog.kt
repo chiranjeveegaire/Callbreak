@@ -26,7 +26,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.cg.callbreak.domain.model.CardSizeOption
 import com.cg.callbreak.domain.model.DisplayMode
 import com.cg.callbreak.domain.model.UserSettings
 import com.cg.callbreak.ui.theme.LocalTablePalette
@@ -35,7 +34,7 @@ import com.cg.callbreak.ui.theme.OnGold
 /**
  * Clean, glass-styled Settings dialog:
  * Theme (Light / Dark / Black / Warm), Eye Filter, Sound, Vibration,
- * Card animation, Card size (Normal / Large), and Developer credit.
+ * Card animation, and Developer credit.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -44,7 +43,6 @@ fun MinimalSettingsDialog(
     onToggleSound: (Boolean) -> Unit,
     onToggleVibration: (Boolean) -> Unit,
     onToggleAnimation: (Boolean) -> Unit,
-    onSelectCardSize: (CardSizeOption) -> Unit,
     onSelectDisplayMode: (DisplayMode) -> Unit,
     onToggleEyeFilter: (Boolean) -> Unit,
     onDismiss: () -> Unit
@@ -121,34 +119,6 @@ fun MinimalSettingsDialog(
                     onCheckedChange = onToggleAnimation,
                     testTag = "settings_animation_toggle"
                 )
-
-                Column(modifier = Modifier.padding(top = 2.dp)) {
-                    Text(
-                        text = "Card size",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = palette.textPrimary
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(top = 2.dp)
-                    ) {
-                        val isLarge = settings.cardSize == CardSizeOption.LARGE
-                        FilterChip(
-                            selected = !isLarge,
-                            onClick = { onSelectCardSize(CardSizeOption.STANDARD) },
-                            label = { Text("Normal") },
-                            colors = chipColors,
-                            modifier = Modifier.testTag("settings_card_size_normal")
-                        )
-                        FilterChip(
-                            selected = isLarge,
-                            onClick = { onSelectCardSize(CardSizeOption.LARGE) },
-                            label = { Text("Large") },
-                            colors = chipColors,
-                            modifier = Modifier.testTag("settings_card_size_large")
-                        )
-                    }
-                }
 
                 HorizontalDivider(color = palette.textMuted.copy(alpha = 0.16f))
                 Text(

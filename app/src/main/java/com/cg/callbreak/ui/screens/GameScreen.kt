@@ -76,7 +76,6 @@ import com.cg.callbreak.domain.engine.ScoringEngine
 import com.cg.callbreak.domain.model.Card
 import com.cg.callbreak.domain.model.CardBackStyle
 import com.cg.callbreak.domain.model.CardDeckStyle
-import com.cg.callbreak.domain.model.CardSizeOption
 import com.cg.callbreak.domain.model.GamePhase
 import com.cg.callbreak.domain.model.GameState
 import com.cg.callbreak.domain.model.Player
@@ -139,7 +138,6 @@ fun GameScreen(
 
     val isHumanTurnToPlay = state.phase is GamePhase.Playing && state.phase.currentPlayerIndex == 0
     val isHumanTurnToBid = state.phase is GamePhase.Bidding && state.phase.currentPlayerIndex == 0
-    val isLargeCards = settings.cardSize == CardSizeOption.LARGE
     val animationsOn = settings.animationsEnabled
     val palette = LocalTablePalette.current
 
@@ -329,7 +327,6 @@ fun GameScreen(
                     // Two-row card hand: top 7, bottom 6 (collapses cleanly to 1 row when <= 7 cards left)
                     TwoRowHumanHand(
                         hand = human.hand,
-                        isLargeCards = isLargeCards,
                         maxHandHeight = maxHandH,
                         legalCards = if (isHumanTurnToPlay) uiState.legalCards else human.hand,
                         selectedCard = if (isHumanTurnToPlay) uiState.selectedCard else null,
@@ -691,7 +688,6 @@ private fun CentralTrickArena(
 @Composable
 private fun TwoRowHumanHand(
     hand: List<Card>,
-    isLargeCards: Boolean,
     maxHandHeight: Dp,
     legalCards: List<Card>,
     selectedCard: Card?,
@@ -718,8 +714,8 @@ private fun TwoRowHumanHand(
         } else {
             (maxHandHeight - 14.dp) / REFERENCE_CARD_ASPECT_RATIO
         }
-        val minCardW = if (maxHandHeight < 120.dp) 36.dp else if (isLargeCards) 44.dp else 40.dp
-        val maxCardW = if (isLargeCards) 82.dp else 74.dp
+        val minCardW = if (maxHandHeight < 120.dp) 36.dp else 40.dp
+        val maxCardW = 78.dp
         val baseCardW = minOf(widthBasedCardW, heightBasedCardW).coerceIn(minCardW, maxCardW)
         val baseCardH = baseCardW * REFERENCE_CARD_ASPECT_RATIO
         val rowOverlap = if (hasTwoRows) -(baseCardH * 0.24f) else 0.dp
