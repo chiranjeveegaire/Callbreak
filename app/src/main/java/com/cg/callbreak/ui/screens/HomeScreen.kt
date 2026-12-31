@@ -49,6 +49,7 @@ import com.cg.callbreak.ui.components.BrandEmblem
 import com.cg.callbreak.ui.components.FeltTableSurface
 import com.cg.callbreak.ui.components.GoldPrimaryButton
 import com.cg.callbreak.ui.components.PlayingCardView
+import com.cg.callbreak.ui.components.REFERENCE_CARD_ASPECT_RATIO
 import com.cg.callbreak.ui.components.UserPhotoAvatar
 import com.cg.callbreak.ui.theme.LocalTablePalette
 import com.cg.callbreak.ui.theme.PlayfairDisplayFontFamily
@@ -89,9 +90,9 @@ fun HomeScreen(
             val logoSize = (minOf(screenW, screenH) * 0.19f).coerceIn(54.dp, 104.dp)
             val titleSize = (minOf(screenW.value, screenH.value * 0.65f) * 0.105f).coerceIn(30f, 50f).sp
             val centerCardW = (minOf(screenW * 0.24f, screenH * 0.17f)).coerceIn(62.dp, 114.dp)
-            val centerCardH = centerCardW * 1.45f
+            val centerCardH = centerCardW * REFERENCE_CARD_ASPECT_RATIO
             val sideCardW = centerCardW * 0.91f
-            val sideCardH = sideCardW * 1.45f
+            val sideCardH = sideCardW * REFERENCE_CARD_ASPECT_RATIO
             val cardSpread = centerCardW * 0.54f
             val sectionGap = if (isShort) 14.dp else (screenH * 0.042f).coerceIn(20.dp, 44.dp)
 

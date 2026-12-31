@@ -88,6 +88,7 @@ import com.cg.callbreak.ui.components.GoldPrimaryButton
 import com.cg.callbreak.ui.components.PanelCard
 import com.cg.callbreak.ui.components.PlayerAvatar
 import com.cg.callbreak.ui.components.PlayingCardView
+import com.cg.callbreak.ui.components.REFERENCE_CARD_ASPECT_RATIO
 import com.cg.callbreak.ui.components.UserPhotoAvatar
 import com.cg.callbreak.ui.theme.ChampagneGold
 import com.cg.callbreak.ui.theme.EmeraldBorder
@@ -523,7 +524,7 @@ private fun GlassSeatBadge(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            CardBackView(backStyle = CardBackStyle.EMERALD_CREST, width = 16.dp, height = 24.dp)
+                            CardBackView(backStyle = CardBackStyle.EMERALD_CREST, width = 16.dp)
                             Text("${player.hand.size}", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                         }
                     }
@@ -559,7 +560,7 @@ private fun GlassSeatBadge(
                         maxLines = 1
                     )
                     if (player.hand.isNotEmpty()) {
-                        CardBackView(backStyle = CardBackStyle.EMERALD_CREST, width = 15.dp, height = 22.dp)
+                        CardBackView(backStyle = CardBackStyle.EMERALD_CREST, width = 15.dp)
                     }
                 }
             }
@@ -615,7 +616,7 @@ private fun CentralTrickArena(
         val minDim = minOf(maxWidth, maxHeight)
         val arenaSize = minDim.coerceIn(116.dp, 320.dp)
         val arenaCardW = (arenaSize * 0.31f).coerceIn(36.dp, 86.dp)
-        val arenaCardH = arenaCardW * 1.44f
+        val arenaCardH = arenaCardW * REFERENCE_CARD_ASPECT_RATIO
         val centerCircleSize = arenaSize * 0.30f
         val centerSpadeSp = (arenaSize.value * 0.14f).coerceIn(16f, 44f).sp
 
@@ -713,14 +714,14 @@ private fun TwoRowHumanHand(
         // Scale cards from BOTH available width and height so the arena never gets crushed on short/landscape windows
         val widthBasedCardW = (availableW - 8.dp) / 6.3f
         val heightBasedCardW = if (hasTwoRows) {
-            (maxHandHeight + 18.dp) / 2.55f
+            (maxHandHeight + 18.dp) / (REFERENCE_CARD_ASPECT_RATIO * 1.77f)
         } else {
-            (maxHandHeight - 14.dp) / 1.44f
+            (maxHandHeight - 14.dp) / REFERENCE_CARD_ASPECT_RATIO
         }
         val minCardW = if (maxHandHeight < 120.dp) 36.dp else if (isLargeCards) 44.dp else 40.dp
         val maxCardW = if (isLargeCards) 82.dp else 74.dp
         val baseCardW = minOf(widthBasedCardW, heightBasedCardW).coerceIn(minCardW, maxCardW)
-        val baseCardH = baseCardW * 1.44f
+        val baseCardH = baseCardW * REFERENCE_CARD_ASPECT_RATIO
         val rowOverlap = if (hasTwoRows) -(baseCardH * 0.24f) else 0.dp
         val liftHeadroom = (baseCardH * 0.14f).coerceIn(6.dp, 14.dp)
 
