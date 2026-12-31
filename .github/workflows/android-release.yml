@@ -518,7 +518,7 @@ jobs:
     if: >-
       !cancelled() && (
         (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success') ||
-        (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.artifact_run_id != '')
+        (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && (inputs.artifact_run_id != '' || needs.build.result == 'success'))
       )
     runs-on: ubuntu-latest
     permissions:
@@ -534,12 +534,81 @@ jobs:
           name: callbreak-apk
           path: ${{ runner.temp }}/release-assets
 
+      - name: Validate & resolve existing artifact run ID
+        id: resolve_run
+        if: github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RAW_RUN_INPUT: ${{ inputs.artifact_run_id }}
+        run: |
+          set -euo pipefail
+          # Trim whitespace and extract a numeric ID if a full Actions URL was pasted
+          CLEAN_INPUT="$(printf '%s' "${RAW_RUN_INPUT}" | xargs)"
+          RUN_ID="$(printf '%s' "${CLEAN_INPUT}" | sed -nE 's#.*actions/runs/([0-9]+).*#\1#p')"
+          if [ -z "${RUN_ID}" ]; then
+            RUN_ID="${CLEAN_INPUT}"
+          fi
+
+          if ! [[ "${RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid artifact_run_id '${RAW_RUN_INPUT}'. Enter a numeric GitHub Actions Workflow Run ID (from the URL .../actions/runs/<RUN_ID>)."
+            exit 1
+          fi
+
+          echo "Checking artifacts for workflow run ID: ${RUN_ID} in ${REPO}..."
+          if ! ARTIFACTS_JSON="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" 2>&1)"; then
+            echo "Run ID ${RUN_ID} returned an error: ${ARTIFACTS_JSON}"
+            # Helpful fallback: check if the user accidentally pasted a Job ID instead of a Workflow Run ID
+            if PARENT_RUN_ID="$(gh api "repos/${REPO}/actions/jobs/${RUN_ID}" --jq '.run_id' 2>/dev/null)" && [ -n "${PARENT_RUN_ID}" ] && [ "${PARENT_RUN_ID}" != "null" ]; then
+              echo "::notice::ID ${RUN_ID} is a Job ID; automatically resolved to parent Workflow Run ID ${PARENT_RUN_ID}."
+              RUN_ID="${PARENT_RUN_ID}"
+              ARTIFACTS_JSON="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts")"
+            else
+              echo "::error::Workflow run '${RUN_ID}' was not found (404) or is inaccessible in ${REPO}. Recent valid non-expired 'callbreak-apk' runs:"
+              gh api "repos/${REPO}/actions/artifacts?name=callbreak-apk&per_page=10" \
+                --jq '.artifacts[] | select(.expired == false) | "  run_id=\(.workflow_run.id)  branch=\(.workflow_run.head_branch)  created=\(.created_at)  size=\(.size_in_bytes)B"' 2>/dev/null || echo "  (none found or insufficient permissions)"
+              exit 1
+            fi
+          fi
+
+          ARTIFACT_INFO="$(echo "${ARTIFACTS_JSON}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          matches = [a for a in data.get("artifacts", []) if a.get("name") == "callbreak-apk"]
+          if not matches:
+              names = [a.get("name") for a in data.get("artifacts", [])]
+              print("MISSING:" + ",".join(names))
+          elif matches[0].get("expired"):
+              print("EXPIRED")
+          else:
+              print("OK:" + str(matches[0].get("id")) + ":" + str(matches[0].get("size_in_bytes", 0)))
+          ')"
+
+          case "${ARTIFACT_INFO}" in
+            OK:*)
+              echo "Verified 'callbreak-apk' exists in run ${RUN_ID} (${ARTIFACT_INFO})."
+              echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+              ;;
+            EXPIRED)
+              echo "::error::Artifact 'callbreak-apk' in run ${RUN_ID} has expired. Trigger this workflow with artifact_run_id left blank to rebuild and attach a fresh APK."
+              exit 1
+              ;;
+            MISSING:*)
+              FOUND="${ARTIFACT_INFO#MISSING:}"
+              echo "::error::Run ${RUN_ID} exists, but does not contain 'callbreak-apk' (found artifacts: ${FOUND:-none}). Recent valid 'callbreak-apk' runs:"
+              gh api "repos/${REPO}/actions/artifacts?name=callbreak-apk&per_page=10" \
+                --jq '.artifacts[] | select(.expired == false) | "  run_id=\(.workflow_run.id)  branch=\(.workflow_run.head_branch)  created=\(.created_at)  size=\(.size_in_bytes)B"' 2>/dev/null || echo "  (none found)"
+              exit 1
+              ;;
+          esac
+
       - name: Download verified APK artifact (existing run, no rebuild)
         if: github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != ''
         uses: actions/download-artifact@v7
         with:
           name: callbreak-apk
-          run-id: ${{ inputs.artifact_run_id }}
+          run-id: ${{ steps.resolve_run.outputs.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-assets
 
