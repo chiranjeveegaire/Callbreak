@@ -20,6 +20,7 @@ debug.keystore
 .build-outputs/
 dist/
 *.apk
+!/Callbreak.apk
 *.aab
 *.jks
 *.keystore

@@ -307,7 +307,7 @@ fun BrandEmblem(
 ) {
     Image(
         painter = painterResource(id = R.drawable.ic_callbreak_mark),
-        contentDescription = "Callbreak logo",
+        contentDescription = "Callbreak Ace of Spades logo",
         contentScale = ContentScale.Fit,
         modifier = modifier.size(size)
     )
